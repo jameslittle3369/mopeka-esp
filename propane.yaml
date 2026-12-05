@@ -1,0 +1,157 @@
+# Mopeka Pro propane sensor (BLE) -> M5Stack AtomS3 Lite -> sensors-backend-fastapi.
+#
+# The Atom listens for the Mopeka's BLE advertisements, decodes them with
+# ESPHome's mopeka_pro_check, and POSTs every value (plus the raw
+# advertisement bytes) to POST /v1/propane-tanks/<name>/log once a minute.
+# No Home Assistant; values also show on the local web_server page.
+#
+#   esphome run propane.yaml     (first time over USB-C, then OTA)
+
+substitutions:
+  name: propane-tank
+  friendly_name: Propane Tank
+  api_url: http://10.0.0.13/v1
+  post_interval: 60s
+  # Vertical cylinder size: 20LB_V, 30LB_V or 40LB_V. Sets the empty/full
+  # distances ESPHome's level % is computed from.
+  tank_type: 20LB_V
+  # The sensor's BLE MAC, kept in secrets.yaml (find it with mopeka_ble below).
+  mopeka_mac: !secret mopeka_mac
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+
+esp32:
+  board: esp32-s3-devkitc-1
+  variant: esp32s3
+  framework:
+    type: esp-idf
+
+logger:
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+# Native API kept for `esphome logs`; nothing else connects to it, so stop
+# ESPHome's default reboot-every-15-min when no client is connected.
+api:
+  reboot_timeout: 0s
+
+ota:
+  - platform: esphome
+
+# Local status page: http://propane-tank.local
+web_server:
+  port: 80
+  version: 3
+
+esp32_ble_tracker:
+  scan_parameters:
+    active: false
+  # Keep the newest raw advertisement for the post below. Mopeka uses the
+  # Nordic manufacturer id; the backend decodes the extra fields ESPHome
+  # doesn't expose (battery volts, sync button, accelerometer).
+  on_ble_manufacturer_data_advertise:
+    - mac_address: ${mopeka_mac}
+      manufacturer_id: "0059"
+      then:
+        - lambda: |-
+            id(last_raw) = format_hex(x);
+            id(last_advert_ms) = millis();
+
+# Discovery: logs every Mopeka in range with its MAC (press the sensor's
+# SYNC button if it doesn't show). Remove once mopeka_mac is set.
+mopeka_ble:
+  show_sensors_without_sync: true
+
+globals:
+  - id: last_raw
+    type: std::string
+    restore_value: false
+  - id: last_advert_ms
+    type: uint32_t
+    restore_value: false
+    initial_value: "0"
+
+sensor:
+  - platform: mopeka_pro_check
+    mac_address: ${mopeka_mac}
+    tank_type: ${tank_type}
+    # Report level/distance even on low-quality reads; the quality is
+    # logged alongside, so poor reads can be filtered later.
+    minimum_signal_quality: LOW
+    level:
+      id: level
+      name: Level
+    distance:
+      id: distance
+      name: Distance
+    temperature:
+      id: temperature
+      name: Temperature
+    battery_level:
+      id: battery
+      name: Battery
+    signal_quality:
+      id: quality
+      name: Read Quality
+    ignored_reads:
+      id: ignored_reads
+      name: Ignored Reads
+
+  - platform: ble_rssi
+    mac_address: ${mopeka_mac}
+    id: mopeka_rssi
+    name: Mopeka BLE Signal
+
+  - platform: wifi_signal
+    id: wifi_rssi
+    name: WiFi Signal
+    update_interval: 60s
+
+http_request:
+  timeout: 10s
+
+# Push every value once a minute. The backend dedups unchanged readings
+# (RSSI excluded), and stores every post's raw bytes. Keys must match
+# PropaneTankLogRequest; a value not known yet is left out (stored null).
+interval:
+  - interval: ${post_interval}
+    then:
+      - if:
+          condition:
+            lambda: return !id(last_raw).empty();
+          then:
+            - http_request.post:
+                url: ${api_url}/propane-tanks/${name}/log
+                request_headers:
+                  Content-Type: application/json
+                json: |-
+                  auto num = [&](const char *key, sensor::Sensor *s) {
+                    if (s->has_state() && !std::isnan(s->state)) root[key] = s->state;
+                  };
+                  root["name"] = "${friendly_name}";
+                  root["mac"] = "${mopeka_mac}";
+                  root["tank_type"] = "${tank_type}";
+                  num("level_pct", id(level));
+                  num("distance_mm", id(distance));
+                  num("temperature_c", id(temperature));
+                  num("battery_pct", id(battery));
+                  num("signal_quality", id(quality));
+                  num("ignored_reads", id(ignored_reads));
+                  num("rssi_dbm", id(mopeka_rssi));
+                  num("wifi_rssi_dbm", id(wifi_rssi));
+                  root["raw"] = id(last_raw);
+                  root["raw_age_s"] = (millis() - id(last_advert_ms)) / 1000;
+                on_response:
+                  then:
+                    - logger.log:
+                        format: "Posted to sensors-api: HTTP %d"
+                        args: [response->status_code]
+                on_error:
+                  then:
+                    - logger.log:
+                        format: "Post to sensors-api failed"
+                        level: WARN
